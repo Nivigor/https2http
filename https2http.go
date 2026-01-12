@@ -1,4 +1,4 @@
-// rproxy
+// https2http
 package main
 
 import (
@@ -7,55 +7,58 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"os"
 
 	"gopkg.in/ini.v1"
 )
 
-type Handle struct {
-	urlR     *url.URL
-	anyQuery bool
-	query    map[string]bool
-}
-
-func (h *Handle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	rewrite := func(r *httputil.ProxyRequest) {
-		r.SetURL(h.urlR)
-		r.Out.Host = r.In.Host
-		r.SetXForwarded()
-	}
-	if h.anyQuery || h.query[r.URL.RawQuery] {
-		proxy := &httputil.ReverseProxy{Rewrite: rewrite}
-		proxy.ServeHTTP(w, r)
-	} else {
-		log.Print(r.Method, "-", r.RemoteAddr, r.URL)
-		fmt.Fprintln(w, "Pook!")
-	}
-}
-
 func main() {
 	cfg, err := ini.Load("https2http.ini")
 	if err != nil {
-		fmt.Printf("Fail to read ini file: %v\n", err)
-		os.Exit(1)
+		log.Fatalf("Fail to read ini file: %v\n", err)
 	}
-	urlStr := cfg.Section("").Key("Back_URL").MustString("http://localhost:80/")
-	Front_port := cfg.Section("").Key("Front_port").MustInt(443)
-	Cert_file := cfg.Section("").Key("Cert_file").MustString("fullchain.pem")
-	Key_file := cfg.Section("").Key("Key_file").MustString("privkey.pem")
+	s := cfg.Section("")
+	urlR, err := url.Parse(s.Key("Back_URL").MustString("http://localhost:80/"))
+	if err != nil {
+		log.Fatalf("Invalid Back_URL in ini file: %v\n", err)
+	}
 
-	anyQuery := !cfg.Section("").HasKey("Query")
+	oldVersion := s.Key("Front_protocol").
+		In("https", []string{"http", "https"}) == "http"
+	frontPort := 443
+	if oldVersion {
+		frontPort = 80
+	}
+	addr := fmt.Sprintf(":%d", s.Key("Front_port").MustInt(frontPort))
+	certFile := s.Key("Cert_file").MustString("fullchain.pem")
+	keyFile := s.Key("Key_file").MustString("privkey.pem")
+
+	anyQuery := s.Key("Query").String() == ""
 	var query = map[string]bool{}
 	if !anyQuery {
-		Query := cfg.Section("").Key("Query").Strings(",")
-		for _, s := range Query {
-			query[s] = true
+		qr := s.Key("Query").Strings(",")
+		for _, q := range qr {
+			query[q] = true
 		}
 	}
-	urlR, _ := url.Parse(urlStr)
-	h := &Handle{urlR, anyQuery, query}
-	if err := http.ListenAndServeTLS(fmt.Sprintf(":%d", Front_port),
-		Cert_file, Key_file, h); err != nil {
-		log.Panic(err)
+
+	proxy := func(w http.ResponseWriter, r *http.Request) {
+		rewrite := func(r *httputil.ProxyRequest) {
+			r.SetURL(urlR)
+			r.Out.Host = r.In.Host
+			r.SetXForwarded()
+		}
+		if anyQuery || query[r.URL.RawQuery] {
+			proxy := &httputil.ReverseProxy{Rewrite: rewrite}
+			proxy.ServeHTTP(w, r)
+		} else {
+			log.Print(r.Method, "-", r.RemoteAddr, r.URL)
+			http.Error(w, "Error 403. Forbidden", http.StatusForbidden)
+		}
+	}
+
+	if oldVersion {
+		http.ListenAndServe(addr, http.HandlerFunc(proxy))
+	} else {
+		http.ListenAndServeTLS(addr, certFile, keyFile, http.HandlerFunc(proxy))
 	}
 }
